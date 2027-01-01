@@ -254,6 +254,8 @@ function OfflineMenu.showFeed(builder, dir, opts)
         return
     end
 
+    OfflineStore.sortStories(manifest)
+
     local view_mode = "compact"
     if builder.reader and type(builder.reader.getListViewMode) == "function" then
         view_mode = builder.reader:getListViewMode()
