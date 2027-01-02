@@ -361,6 +361,9 @@ function OfflineStore.loadManifest(dir)
         return nil
     end
     manifest.stories = type(manifest.stories) == "table" and manifest.stories or {}
+    -- Every reader of a manifest gets the same publication order, including
+    -- code that reloads it while a menu is open.
+    OfflineStore.sortStories(manifest)
     manifest.dir = dir
     return manifest
 end
