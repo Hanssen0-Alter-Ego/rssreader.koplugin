@@ -130,7 +130,7 @@ end
 
 -- Up to `limit` stories of a remote feed that are not in the manifest yet,
 -- newest first. Returns ok, stories_or_error.
-local function collectRemoteStories(builder, entry, manifest, limit, unread_only, skip_keys)
+local function collectRemoteStories(builder, entry, manifest, limit, unread_only, skip_keys, on_page)
     local account = OfflineDownload.findAccount(builder, entry.account)
     if not account then
         return false, _("Account not found.")
@@ -147,43 +147,53 @@ local function collectRemoteStories(builder, entry, manifest, limit, unread_only
         client:getTagNode(tag_name)
     end
 
-    local collected, seen = {}, {}
+    local ordered, by_key, collected = {}, {}, {}
     local continuation
     for page = 1, MAX_PAGES_PER_FEED do
         local fetch_id, options = fetchRequest(entry, page, unread_only, continuation)
         local ok, data = client:fetchStories(fetch_id, options)
         if not ok then
-            if page == 1 then
-                return false, data
-            end
+            if page == 1 then return false, data end
             break
         end
         local stories = type(data) == "table" and data.stories or {}
         local new_on_page = 0
-        for _i, story in ipairs(stories) do
+        for _, story in ipairs(stories) do
             utils.normalizeStoryReadState(story)
             utils.normalizeStoryLink(story)
             local key = utils.storyUniqueKey(story)
-            if key and not seen[key] then
-                seen[key] = true
-                new_on_page = new_on_page + 1
-                if (not unread_only or utils.isUnread(story))
-                        and not (unread_only and skip_keys and skip_keys[key])
-                        and not OfflineStore.hasStory(manifest, key) then
+            if key then
+                local previous = by_key[key]
+                if not previous then
+                    ordered[#ordered + 1] = key
+                    new_on_page = new_on_page + 1
+                end
+                if not previous or (on_page and story.changed_at
+                        and story.changed_at >= (previous.changed_at or 0)) then
                     story._rss_offline_key = key
-                    table.insert(collected, story)
-                    if #collected >= limit then
-                        return true, collected
-                    end
+                    by_key[key] = story
                 end
             end
         end
-        continuation = data.continuation
-        -- No more pages, or a backend that ignores the page number (it
-        -- returned only stories already seen).
-        if not data.more_stories or new_on_page == 0 then
-            break
+        if on_page then
+            local current, skips = on_page(stories)
+            if not current then return false, skips end
+            manifest, skip_keys = current, skips
         end
+        -- Re-evaluate candidates against the latest retention decision: a
+        -- shifted page can restore an already cached row or change its state.
+        collected = {}
+        for _, key in ipairs(ordered) do
+            local story = by_key[key]
+            if (not unread_only or utils.isUnread(story))
+                    and not (unread_only and skip_keys and skip_keys[key])
+                    and not OfflineStore.hasStory(manifest, key) then
+                collected[#collected + 1] = story
+                if #collected == limit then return true, collected end
+            end
+        end
+        continuation = data.continuation
+        if not data.more_stories or new_on_page == 0 then break end
     end
     return true, collected
 end
@@ -227,7 +237,7 @@ end
 -- The manifest's record of a downloaded story: where its file is, and the
 -- story's own fields (minus the article) for the list and, later, for
 -- telling the server it was read.
-local function manifestEntry(story, path)
+local function manifestEntry(story, path, account_type, pending, fetched_at)
     local source = {}
     for key, value in pairs(story) do
         if not DROPPED_STORY_FIELDS[key] and type(key) == "string" and not key:match("^_rss_") then
@@ -242,12 +252,20 @@ local function manifestEntry(story, path)
     if snippet then
         source.summary = snippet
     end
+    local read = account_type == "miniflux" and not utils.isUnread(story) or false
+    local id = story.id or story.story_id
+    local item = id and pending and pending[tostring(id)]
+    if item and OfflineStore.localReadWins(item, story.changed_at) then
+        read = item.read
+    end
     return {
         key = story._rss_offline_key,
         title = utils.resolveStoryDocumentTitle(story),
         path = path,
-        read = false,
+        read = read,
         downloaded = os.time(),
+        server_changed_at = account_type == "miniflux" and story.changed_at or nil,
+        fetched_at = account_type == "miniflux" and fetched_at or nil,
         story = source,
     }
 end
@@ -428,13 +446,21 @@ end
 
 -- options: the dialog's values (OfflineStore.LAST_RUN_DEFAULTS shape).
 -- on_done(summary) runs after the last feed, also after a cancel.
+local downloading = false
+
+function OfflineDownload.isDownloading()
+    return downloading
+end
+
 function OfflineDownload.run(builder, selection, options, on_done)
     if #selection == 0 then
         UIManager:show(InfoMessage:new{ text = _("No feeds selected."), timeout = 3 })
         return
     end
 
-    local summary = { stories = 0, failed = 0, feeds_failed = 0, cancelled = false }
+    if downloading then return end
+    local summary = { stories = 0, failed = 0, feeds_failed = 0, cancelled = false, read_sync_failed = false }
+    local pull_failed, pull_skipped = {}, false
     local cancelled = false
     local progress_widget
 
@@ -460,6 +486,7 @@ function OfflineDownload.run(builder, selection, options, on_done)
     end
 
     local function finish()
+        downloading = false
         closeProgress()
         summary.cancelled = cancelled
         local text
@@ -473,6 +500,9 @@ function OfflineDownload.run(builder, selection, options, on_done)
         end
         if summary.feeds_failed > 0 then
             text = text .. "\n" .. T(_("%1 feeds could not be loaded."), summary.feeds_failed)
+        end
+        if summary.read_sync_failed then
+            text = text .. "\n" .. _("Miniflux read-state sync incomplete; affected previous downloads kept.")
         end
         UIManager:show(InfoMessage:new{ text = text, timeout = 5 })
         if options.wifi_off and not cancelled and Device:hasWifiToggle() then
@@ -508,41 +538,87 @@ function OfflineDownload.run(builder, selection, options, on_done)
         showProgress(header .. "\n" .. _("Loading story list…"))
 
         local dir = OfflineStore.ensureDir(OfflineStore.feedDir(entry.account, entry.feed_id))
-        local manifest = OfflineStore.loadManifest(dir) or OfflineStore.newManifest(entry)
+        local manifest, manifest_err = OfflineStore.loadManifest(dir, true)
+        local queue, queue_err = {}
+        if entry.account_type == "miniflux" or (entry.account_type ~= "local" and options.unread_only) then
+            queue, queue_err = OfflineStore.loadPending()
+        end
+        if manifest_err or queue_err then
+            logger.warn(LOG_TAG, "Cannot read offline data", feed_label, manifest_err or queue_err)
+            summary.feeds_failed = summary.feeds_failed + 1
+            nextFeed()
+            return
+        end
+        manifest = manifest or OfflineStore.newManifest(entry)
         manifest.feed_title = entry.title or manifest.feed_title
         manifest.account_type = entry.account_type or manifest.account_type
 
         -- Retention is applied in memory first (so deleted stories can be
         -- downloaded again), but the old files only go once the feed has
         -- loaded: a feed that fails keeps what it had.
-        local read_before = {}
-        for _i, story_entry in ipairs(manifest.stories) do
-            if story_entry.read and story_entry.key then
-                read_before[story_entry.key] = true
+        local unsafe_retention = entry.account_type == "miniflux" and (pull_skipped or pull_failed[entry.account])
+        if unsafe_retention then summary.read_sync_failed = true end
+        local retention = unsafe_retention and OfflineStore.RETENTION_KEEP or options.retention
+        local removed_paths, skip_keys, pending
+
+        local function prepareRetention()
+            skip_keys = OfflineStore.readKeysInQueue(queue, entry.account)
+            if options.unread_only then
+                for _, story in ipairs(manifest.stories) do
+                    if story.read and story.key then skip_keys[story.key] = true end
+                end
+            end
+            removed_paths = OfflineStore.applyRetention(manifest, retention)
+            pending = {}
+            if entry.account_type == "miniflux" then
+                for _, item in ipairs(queue) do
+                    if item.account == entry.account then
+                        local id = item.story and (item.story.id or item.story.story_id)
+                        if id then pending[tostring(id)] = item end
+                    end
+                end
             end
         end
-        local removed_paths = OfflineStore.applyRetention(manifest, options.retention)
+        prepareRetention()
 
-        -- Stories read here are not downloaded again, even while the server
-        -- still has them unread (manual sync, or a sync that failed).
-        local skip_keys = OfflineStore.readKeysInQueue(OfflineStore.loadPending(), entry.account)
-        if options.unread_only then
-            for key in pairs(read_before) do
-                skip_keys[key] = true
+        local onPage
+        if entry.account_type == "miniflux" then
+            onPage = function(stories)
+                -- Reconcile the whole received page (even rows beyond the
+                -- download quota), then refresh retention and skip keys.
+                local ok, err = require("rssreader_offline_sync").reconcileFeedStories(entry.account, stories)
+                if not ok then
+                    summary.read_sync_failed = true
+                    return nil, err
+                end
+                local latest, manifest_err = OfflineStore.loadManifest(dir, true)
+                queue, queue_err = OfflineStore.loadPending()
+                if manifest_err or queue_err then return nil, manifest_err or queue_err end
+                manifest = latest or OfflineStore.newManifest(entry)
+                manifest.feed_title = entry.title or manifest.feed_title
+                manifest.account_type = entry.account_type or manifest.account_type
+                prepareRetention()
+                return manifest, skip_keys
             end
         end
 
         local collect = entry.account_type == "local" and collectLocalStories or collectRemoteStories
+        local fetched_at = os.time()
         local call_ok, ok, stories_or_err = pcall(collect, builder, entry, manifest,
-            options.max_per_feed, options.unread_only, skip_keys)
+            options.max_per_feed, options.unread_only, skip_keys, onPage)
         if not call_ok or not ok then
             logger.warn(LOG_TAG, "Cannot load", feed_label, call_ok and stories_or_err or ok)
             summary.feeds_failed = summary.feeds_failed + 1
             nextFeed()
             return
         end
+        if not OfflineStore.saveManifest(dir, manifest) then
+            logger.warn(LOG_TAG, "Cannot save", feed_label)
+            summary.feeds_failed = summary.feeds_failed + 1
+            nextFeed()
+            return
+        end
         OfflineStore.removeFiles(removed_paths)
-        OfflineStore.saveManifest(dir, manifest)
         local fetched = type(stories_or_err) == "table" and stories_or_err or {}
 
         local insert_at = 1
@@ -578,7 +654,7 @@ function OfflineDownload.run(builder, selection, options, on_done)
             utils.fetchStoryContent(story, builder, function(content, err, info)
                 local path = content and utils.saveFetchedStory(story, content, info, dir, LOG_TAG)
                 if path then
-                    insert_at = OfflineStore.insertStory(manifest, manifestEntry(story, path), insert_at)
+                    insert_at = OfflineStore.insertStory(manifest, manifestEntry(story, path, entry.account_type, pending, fetched_at), insert_at)
                     OfflineStore.saveManifest(dir, manifest)
                     summary.stories = summary.stories + 1
                 else
@@ -588,6 +664,7 @@ function OfflineDownload.run(builder, selection, options, on_done)
                 UIManager:scheduleIn(0.1, nextStory)
             end, {
                 silent = true,
+                already_online = true,
                 download_images = options.download_images,
                 raw_content = raw_content,
             })
@@ -609,9 +686,14 @@ function OfflineDownload.run(builder, selection, options, on_done)
     end
 
     NetworkMgr:runWhenOnline(function()
-        -- Read states from earlier offline reading go first (automatic mode),
-        -- so "Only unread" does not download those stories again.
-        require("rssreader_offline_sync").autoSync(builder, { on_done = nextFeed })
+        if downloading then return end
+        downloading = true
+        -- Reconcile server states before retention and unread filtering.
+        require("rssreader_offline_sync").syncForDownload(builder, selection, function(result)
+            pull_failed = result.pull_failed or {}
+            pull_skipped = result.pull_skipped
+            nextFeed()
+        end)
     end)
 end
 

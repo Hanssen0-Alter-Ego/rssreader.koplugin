@@ -53,29 +53,63 @@ local function syncLocalReadState(builder, manifest, story_entry)
     end
 end
 
+-- A sync may have updated the on-disk manifest while a menu was open.
+-- Reload it before changing one article so stale menu state cannot undo
+-- server updates to other articles.
+local function reloadManifest(manifest)
+    local latest = OfflineStore.loadManifest(manifest.dir, true)
+    if not latest then return false end
+    manifest.stories = latest.stories
+    return true
+end
+
 -- Marks stories read or unread in the manifest; for a remote account the
 -- change also waits in the queue for the server (rssreader_offline_sync).
 local function setRead(builder, manifest, story_entries, is_read)
-    local queue = manifest.account_type ~= "local" and OfflineStore.loadPending() or nil
-    for _i, story_entry in ipairs(story_entries) do
-        story_entry.read = is_read and true or false
-        if queue and story_entry.key then
-            local story = story_entry.story or {}
-            OfflineStore.queueReadState(queue, {
-                account = manifest.account,
-                -- A story of an aggregated view (All Unread) knows its own feed.
-                feed_id = utils.resolveStoryFeedId(nil, story) or manifest.feed_id,
-                key = story_entry.key,
-                read = story_entry.read,
-                story = story,
-            })
-        else
-            syncLocalReadState(builder, manifest, story_entry)
+    if not reloadManifest(manifest) then
+        UIManager:show(InfoMessage:new{ text = _("Could not load read states."), timeout = 3 })
+        return
+    end
+    local queue
+    if manifest.account_type ~= "local" then
+        local err
+        queue, err = OfflineStore.loadPending()
+        if err then
+            UIManager:show(InfoMessage:new{ text = _("Could not load pending read states."), timeout = 3 })
+            return
         end
     end
-    OfflineStore.saveManifest(manifest.dir, manifest)
-    if queue then
-        OfflineStore.savePending(queue)
+    local changed_at = manifest.account_type == "miniflux" and os.time() or nil
+    for _, selected in ipairs(story_entries) do
+        local story_entry = OfflineStore.findStory(manifest, selected.key, selected.path)
+        if story_entry then
+            story_entry.read = is_read and true or false
+            if queue and story_entry.key then
+                local story = story_entry.story or {}
+                OfflineStore.queueReadState(queue, {
+                    account = manifest.account,
+                    -- A story of an aggregated view (All Unread) knows its own feed.
+                    feed_id = utils.resolveStoryFeedId(nil, story) or manifest.feed_id,
+                    key = story_entry.key,
+                    read = story_entry.read,
+                    changed_at = changed_at,
+                    story = story,
+                })
+            else
+                syncLocalReadState(builder, manifest, story_entry)
+            end
+        end
+    end
+    -- Persist pending edits before the manifest so a failed write never
+    -- silently loses the local action to a later server pull.
+    if queue and not OfflineStore.savePending(queue) then
+        reloadManifest(manifest)
+        UIManager:show(InfoMessage:new{ text = _("Could not save read states."), timeout = 3 })
+        return
+    end
+    if not OfflineStore.saveManifest(manifest.dir, manifest) then
+        reloadManifest(manifest)
+        UIManager:show(InfoMessage:new{ text = _("Could not save read states."), timeout = 3 })
     end
 end
 
@@ -135,10 +169,11 @@ function OfflineMenu.buildRootItems(builder, refresh)
         },
     }
 
-    local pending = OfflineSync.pendingCount()
-    if pending > 0 then
+    local pending, queue_err = OfflineSync.pendingCount()
+    if pending > 0 or queue_err then
         table.insert(items, {
-            text = T(_("Sync read states (%1 pending)"), pending),
+            text = queue_err and _("Could not load pending read states.")
+                or T(_("Sync read states (%1 pending)"), pending),
             keep_menu_open = true,
             callback = function()
                 OfflineSync.run(builder, { on_done = refresh })
@@ -192,6 +227,7 @@ function OfflineMenu.showFeedHoldDialog(builder, manifest, refresh)
             align = "left",
             callback = function()
                 close()
+                reloadManifest(manifest)
                 local unread = {}
                 for _i, story_entry in ipairs(manifest.stories) do
                     if not story_entry.read then
@@ -301,12 +337,15 @@ function OfflineMenu.showFeed(builder, dir, opts)
     for index, story_entry in ipairs(manifest.stories) do
         local story = displayStory(story_entry)
         story._rss_offline_key = story_entry.key
+        story._rss_offline_path = story_entry.path
         adjacent_stories[index] = story
     end
     menu._rss_story_context = {
         feed_node = { _rss_stories = adjacent_stories },
         open_story = function(index)
-            local story_entry = manifest.stories[index]
+            local story = adjacent_stories[index]
+            local key = story and story._rss_offline_key
+            local story_entry = key and OfflineStore.findStory(manifest, key, story._rss_offline_path)
             if story_entry then
                 OfflineMenu.openStory(builder, manifest, story_entry, menu)
             end
@@ -321,6 +360,12 @@ function OfflineMenu.showFeed(builder, dir, opts)
 end
 
 function OfflineMenu.openStory(builder, manifest, story_entry, menu)
+    if not reloadManifest(manifest) then
+        UIManager:show(InfoMessage:new{ text = _("Could not load read states."), timeout = 3 })
+        return
+    end
+    story_entry = OfflineStore.findStory(manifest, story_entry.key, story_entry.path)
+    if not story_entry then return end
     local path = story_entry.path
     if not path or lfs.attributes(path, "mode") ~= "file" then
         UIManager:show(InfoMessage:new{ text = _("The downloaded file is missing."), timeout = 3 })
@@ -348,6 +393,12 @@ function OfflineMenu.openStory(builder, manifest, story_entry, menu)
 end
 
 function OfflineMenu.showStoryHoldDialog(builder, manifest, story_entry, menu, build_items)
+    if not reloadManifest(manifest) then
+        UIManager:show(InfoMessage:new{ text = _("Could not load read states."), timeout = 3 })
+        return
+    end
+    story_entry = OfflineStore.findStory(manifest, story_entry.key, story_entry.path)
+    if not story_entry then return end
     local dialog
     local function redraw()
         if menu and menu.switchItemTable then
@@ -374,7 +425,11 @@ function OfflineMenu.showStoryHoldDialog(builder, manifest, story_entry, menu, b
                 background = Blitbuffer.COLOR_WHITE,
                 callback = function()
                     UIManager:close(dialog)
-                    local _story, index = OfflineStore.findStory(manifest, story_entry.key)
+                    if not reloadManifest(manifest) then
+                        UIManager:show(InfoMessage:new{ text = _("Could not load read states."), timeout = 3 })
+                        return
+                    end
+                    local _story, index = OfflineStore.findStory(manifest, story_entry.key, story_entry.path)
                     if index then
                         table.remove(manifest.stories, index)
                         OfflineStore.saveManifest(manifest.dir, manifest)

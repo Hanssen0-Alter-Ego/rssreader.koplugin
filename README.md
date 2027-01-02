@@ -177,10 +177,11 @@ The progress message shows the feed and story being downloaded; tap it to cancel
 
 ### Syncing Read States
 Stories you read or mark in Offline Mode are marked on the server too:
-- **Read-state sync: automatic** (default): it happens when the device comes online, before a download, and before you open the account. It runs quietly and shows a short message. It asks first only when it would take more than 20 requests to the server
+- **Read-state sync: automatic** (default): it happens when the device comes online, before a download, and before you open the account. It runs quietly and shows a short message. It asks first when checking and uploading pending changes would take more than 20 requests
 - **Read-state sync: manual**: nothing is sent until you tap **Sync read states (N pending)** in Offline
 - Changes that could not be sent stay pending and are tried again next time
-- CommaFeed, FreshRSS, Miniflux, NewsBlur and Feedbin send up to 100 stories per request; Fever API sends one request per story
+- Miniflux also pulls read/unread changes for cached articles before a download, including in manual upload mode. A newer server change wins over a pending local edit; in the same second (or for older pending edits without timestamps), the local edit wins unless the server already agrees. Read-state reconciliation happens before the selected download retention policy is applied. A download pulls the selected Miniflux accounts' deltas; other automatic upload triggers check only their pending entries before sending. Miniflux uses the same change timestamp for read state, starred and sharing changes, and the device and server clocks should agree.
+- CommaFeed, FreshRSS, NewsBlur and Feedbin send up to 100 stories per request; Miniflux verifies up to 10 reads per batch before sending, and Fever API sends one request per story. Miniflux cannot atomically compare a timestamp when writing, so concurrent changes during verification and upload remain possible. Unreadable offline state is preserved rather than silently overwritten; a damaged file needs manual repair or removal.
 - Local feeds need no sync: reading the downloaded copy marks the story read in the feed too
 
 ### Gestures and Profiles

@@ -907,7 +907,8 @@ function RSSReader:openAdjacentArticle(only_unread)
     local index
     for i, story in ipairs(stories or {}) do
         -- Offline stories carry the key their article was marked with.
-        if story_key and (story._rss_offline_key or utils.storyUniqueKey(story)) == story_key then
+        if story_key and (story._rss_offline_key or utils.storyUniqueKey(story)) == story_key
+                and (not story._rss_offline_path or ReaderReturn.isArticle(story._rss_offline_path)) then
             index = i
             break
         end
